@@ -26,6 +26,7 @@ import {
 import {
   buildBdVenueCandidate,
   checkContactEmailFence,
+  checkLinkedHumanContactFence,
   closureVenueNameKey,
   type BdVenueCandidateOptions,
   type NetworkCoreBridge,
@@ -37,8 +38,9 @@ import {
   evaluateContactHygiene,
   isLocalQuietHours,
   keyedContactHash,
+  PolicyViolationError,
 } from "./policy.ts";
-import type { MarketingStore } from "./store.ts";
+import { computeMarketingPhoneHash, type MarketingStore } from "./store.ts";
 import type {
   AppId,
   BdDeal,
@@ -299,6 +301,10 @@ export class BdPipelineEngine {
     this.lastSigningSecret = opts?.signingSecret?.trim() || null;
   }
 
+  getEnv(): Record<string, string | undefined> {
+    return this.env;
+  }
+
   private resolveDtmfSigningSecret(explicitSecret?: string): string {
     const direct = explicitSecret?.trim() || this.lastSigningSecret?.trim();
     if (direct) return direct;
@@ -467,6 +473,7 @@ export class BdPipelineEngine {
   validateDealBoundsForWrite(
     deal: Pick<BdDeal, "offeredCents" | "phoneCallbackVerified" | "contractHash" | "stage" | "qrBatchId">,
     maxVenueCents = this.maxVenueOfferCents,
+    opts?: { readonly contactSafe?: boolean },
   ): { readonly allowed: boolean; readonly reason?: string } {
     if (!Number.isFinite(deal.offeredCents) || deal.offeredCents < 0) {
       return { allowed: false, reason: "invalid_offered_cents" };
@@ -487,7 +494,7 @@ export class BdPipelineEngine {
               maxVenueCents,
               dtmfCallbackVerified: deal.phoneCallbackVerified,
               contractSigned: Boolean(deal.contractHash && deal.contractHash.trim().length >= 16),
-              contactSafe: true,
+              contactSafe: opts?.contactSafe ?? true,
             })
           : this.evaluateBounds(deal, maxVenueCents);
       if (!bounds.allowed) return bounds;
@@ -506,9 +513,14 @@ export class BdPipelineEngine {
   }
 
   evaluateBounds(
-    deal: Pick<BdDeal, "offeredCents" | "phoneCallbackVerified" | "contractHash">,
+    deal: Pick<BdDeal, "offeredCents" | "phoneCallbackVerified" | "contractHash"> & {
+      readonly stage?: BdDealStage;
+    },
     maxVenueCents = this.maxVenueOfferCents,
   ): { readonly allowed: boolean; readonly reason?: string } {
+    if (deal.stage === "closed_lost") {
+      return { allowed: false, reason: "bd_deal_closed_lost" };
+    }
     return evaluateBdDealBounds({
       offeredCents: deal.offeredCents,
       maxVenueCents,
@@ -520,7 +532,11 @@ export class BdPipelineEngine {
   transitionStage(
     deal: BdDeal,
     nextStage: BdDealStage,
-    opts?: { readonly maxVenueCents?: number; readonly notes?: string | null },
+    opts?: {
+      readonly maxVenueCents?: number;
+      readonly notes?: string | null;
+      readonly contactSafe?: boolean;
+    },
   ): BdStageTransitionResult {
     const allowedNext = ALLOWED_BD_TRANSITIONS[deal.stage];
     if (!allowedNext.includes(nextStage)) {
@@ -540,7 +556,7 @@ export class BdPipelineEngine {
               maxVenueCents: maxCents,
               dtmfCallbackVerified: deal.phoneCallbackVerified,
               contractSigned: Boolean(deal.contractHash && deal.contractHash.trim().length >= 16),
-              contactSafe: true,
+              contactSafe: opts?.contactSafe ?? true,
             })
           : this.evaluateBounds(deal, maxCents);
       if (!bounds.allowed) {
@@ -845,6 +861,7 @@ export class BdPipelineEngine {
 export interface BdOutreachGateInput {
   readonly deal: Pick<BdDeal, "id" | "campaignId" | "contactEmail" | "businessPhone"> & {
     readonly city?: string;
+    readonly stage?: BdDealStage;
   };
   readonly store: MarketingStore;
   readonly bridge?: NetworkCoreBridge;
@@ -861,28 +878,132 @@ export interface BdOutreachGateResult {
   readonly contactHash?: string;
 }
 
-export async function gateBdOutreach(input: BdOutreachGateInput): Promise<BdOutreachGateResult> {
-  const env = input.env ?? process.env;
-  const clock = input.clock ?? input.store.clock ?? new RealClock();
+const BD_OPT_OUT_REASON_RE = /(?:stop|unsub|opt[\s_-]*out|revoke|refusal)/i;
+
+function isBdOptOutReason(reason: string | null | undefined): boolean {
+  return typeof reason === "string" && BD_OPT_OUT_REASON_RE.test(reason);
+}
+
+interface BdContactSafetyEvaluation {
+  readonly emailHash: string | null;
+  readonly phoneHash: string | null;
+  readonly contactHash: string | null;
+  readonly lookupHashes: readonly string[];
+  readonly isKnownMinor: boolean;
+  readonly isStopped: boolean;
+  readonly isBanned: boolean;
+  readonly contactSafe: boolean;
+  readonly bridgeReason?: string;
+  readonly reason?: string;
+}
+
+function resolveBdContactEnv(
+  explicitEnv: Record<string, string | undefined> | undefined,
+  store: MarketingStore,
+  engine?: BdPipelineEngine,
+): Record<string, string | undefined> {
+  const base = explicitEnv ?? engine?.getEnv() ?? process.env;
+  if (
+    base.PLATFORM_HASH_KEY?.trim() ||
+    base.MARKETING_CONTACT_HASH_KEY?.trim() ||
+    base.MARKETING_HASH_KEY?.trim()
+  ) {
+    return base;
+  }
+  const storeHashKey = (store as unknown as { readonly hashKey?: unknown }).hashKey;
+  if (typeof storeHashKey === "string" && storeHashKey.trim().length > 0) {
+    return { ...base, PLATFORM_HASH_KEY: storeHashKey.trim() };
+  }
+  return base;
+}
+
+async function evaluateBdContactSafety(input: {
+  readonly deal: Pick<BdDeal, "contactEmail" | "businessPhone">;
+  readonly store: MarketingStore;
+  readonly bridge?: NetworkCoreBridge;
+  readonly engine?: BdPipelineEngine;
+  readonly env?: Record<string, string | undefined>;
+}): Promise<BdContactSafetyEvaluation> {
+  const env = resolveBdContactEnv(input.env, input.store, input.engine);
   const emailHash = input.deal.contactEmail
     ? keyedContactHash("email", input.deal.contactEmail, env)
     : null;
   const phoneHash = input.deal.businessPhone
     ? keyedContactHash("phone", input.deal.businessPhone, env)
     : null;
+  const hashKey =
+    env.PLATFORM_HASH_KEY?.trim() ||
+    env.MARKETING_CONTACT_HASH_KEY?.trim() ||
+    env.MARKETING_HASH_KEY?.trim() ||
+    undefined;
+  const legacyPhoneHash = input.deal.businessPhone
+    ? computeMarketingPhoneHash(input.deal.businessPhone, hashKey)
+    : null;
   const contactHash = emailHash ?? phoneHash;
-  if (!contactHash) {
-    return { allowed: false, reason: "missing_bd_contact_address" };
+  const lookupHashes = [...new Set([emailHash, phoneHash, legacyPhoneHash].filter((h): h is string => Boolean(h)))];
+
+  let suppressionMinor = false;
+  let suppressionStopped = false;
+  let suppressionBanned = false;
+  for (const hash of lookupHashes) {
+    const sup = await input.store.isContactSuppressed(hash);
+    if (!sup) continue;
+    if (sup.isMinor) {
+      suppressionMinor = true;
+    } else if (isBdOptOutReason(sup.reason)) {
+      suppressionStopped = true;
+    } else {
+      suppressionBanned = true;
+    }
   }
 
-  const suppression =
-    (emailHash ? await input.store.isContactSuppressed(emailHash) : null) ??
-    (phoneHash ? await input.store.isContactSuppressed(phoneHash) : null);
-
+  let humanMinor = false;
+  let humanStopped = false;
+  let humanBanned = false;
   let bridgeBanned = false;
   let bridgeStopped = false;
   let bridgeMinor = false;
   let bridgeReason: string | undefined;
+
+  if (typeof input.store.getHumanByHmac === "function") {
+    const seenHumanIds = new Set<string>();
+    for (const hash of lookupHashes) {
+      const human = await input.store.getHumanByHmac(hash);
+      if (!human || seenHumanIds.has(human.id)) continue;
+      seenHumanIds.add(human.id);
+      if (typeof human.lowestAge === "number" && human.lowestAge < 18) {
+        humanMinor = true;
+      }
+      if (human.banned) {
+        humanBanned = true;
+      } else if (human.stopped) {
+        humanStopped = true;
+      }
+      if (input.bridge && typeof input.store.getHumanPlatformPhoneHash === "function") {
+        const linkedVerdict = await checkLinkedHumanContactFence(input.bridge, input.store, human);
+        if (!linkedVerdict.allowed) {
+          const optOutVerdict = linkedVerdict.globallyStopped || isBdOptOutReason(linkedVerdict.reason);
+          bridgeBanned =
+            bridgeBanned ||
+            linkedVerdict.banned ||
+            linkedVerdict.recycledHold ||
+            (!optOutVerdict && !linkedVerdict.knownMinor);
+          bridgeStopped = bridgeStopped || optOutVerdict;
+          bridgeMinor = bridgeMinor || linkedVerdict.knownMinor;
+          bridgeReason = bridgeReason ?? linkedVerdict.reason;
+        }
+      }
+    }
+  }
+
+  if (typeof input.store.isPhoneHashSuppressed === "function") {
+    for (const ph of new Set([phoneHash, legacyPhoneHash].filter((h): h is string => Boolean(h)))) {
+      if (await input.store.isPhoneHashSuppressed(ph)) {
+        suppressionStopped = true;
+      }
+    }
+  }
+
   if (input.bridge) {
     let verdict: ContactFenceVerdict | null =
       input.deal.contactEmail && emailHash
@@ -896,22 +1017,84 @@ export async function gateBdOutreach(input: BdOutreachGateInput): Promise<BdOutr
       });
     }
     if (verdict && !verdict.allowed) {
+      const optOutVerdict = verdict.globallyStopped || isBdOptOutReason(verdict.reason);
       bridgeBanned =
-        verdict.banned || verdict.recycledHold || (!verdict.globallyStopped && !verdict.knownMinor);
-      bridgeStopped = verdict.globallyStopped;
-      bridgeMinor = verdict.knownMinor;
-      bridgeReason = verdict.reason;
+        bridgeBanned ||
+        (!optOutVerdict && (verdict.banned || verdict.recycledHold || !verdict.knownMinor));
+      bridgeStopped = bridgeStopped || optOutVerdict;
+      bridgeMinor = bridgeMinor || verdict.knownMinor;
+      bridgeReason = bridgeReason ?? verdict.reason;
     }
   }
 
-  const isKnownMinor = Boolean(suppression?.isMinor) || bridgeMinor;
-  const isStopped =
-    bridgeStopped || Boolean(suppression && suppression.reason.includes("stop"));
-  const isBanned =
-    bridgeBanned ||
-    Boolean(suppression && !suppression.isMinor && !suppression.reason.includes("stop"));
+  const isKnownMinor = suppressionMinor || humanMinor || bridgeMinor;
+  const isStopped = bridgeStopped || suppressionStopped || humanStopped;
+  const isBanned = bridgeBanned || suppressionBanned || humanBanned;
+  const contactSafe = !isKnownMinor && !isStopped && !isBanned;
+  const reason = isKnownMinor
+    ? (bridgeReason ?? "known_minor")
+    : isStopped
+      ? (bridgeReason ?? "contact_stopped")
+      : isBanned
+        ? (bridgeReason ?? "contact_banned")
+        : undefined;
 
-  const stats = await input.store.getContactTouchpointStats(contactHash, clock.now());
+  return {
+    emailHash,
+    phoneHash,
+    contactHash,
+    lookupHashes,
+    isKnownMinor,
+    isStopped,
+    isBanned,
+    contactSafe,
+    ...(bridgeReason ? { bridgeReason } : {}),
+    ...(reason ? { reason } : {}),
+  };
+}
+
+export async function gateBdOutreach(input: BdOutreachGateInput): Promise<BdOutreachGateResult> {
+  const env = input.env ?? process.env;
+  const clock = input.clock ?? input.store.clock ?? new RealClock();
+  const safety = await evaluateBdContactSafety({
+    deal: input.deal,
+    store: input.store,
+    bridge: input.bridge,
+    env,
+  });
+  const { contactHash } = safety;
+  if (input.deal.stage === "closed_lost") {
+    return {
+      allowed: false,
+      reason: "bd_outreach_blocked_closed_lost",
+      ...(contactHash ? { contactHash } : {}),
+    };
+  }
+  if (!contactHash) {
+    return { allowed: false, reason: "missing_bd_contact_address" };
+  }
+
+  const touchHashes = [...new Set([safety.emailHash, safety.phoneHash].filter((h): h is string => Boolean(h)))];
+  const statsList = await Promise.all(
+    (touchHashes.length > 0 ? touchHashes : [contactHash]).map((h) =>
+      input.store.getContactTouchpointStats(h, clock.now()),
+    ),
+  );
+  const stats = statsList.reduce(
+    (acc, cur) => ({
+      daysSinceLastCold: Math.min(acc.daysSinceLastCold, cur.daysSinceLastCold),
+      coldTouches30d: Math.max(acc.coldTouches30d, cur.coldTouches30d),
+      unansweredColdStreak: Math.max(acc.unansweredColdStreak, cur.unansweredColdStreak),
+      opTouchesToday: Math.max(acc.opTouchesToday, cur.opTouchesToday),
+    }),
+    {
+      daysSinceLastCold: Number.POSITIVE_INFINITY,
+      coldTouches30d: 0,
+      unansweredColdStreak: 0,
+      opTouchesToday: 0,
+    },
+  );
+
   const quietHours =
     input.isQuietHours !== undefined
       ? Boolean(input.isQuietHours)
@@ -919,9 +1102,9 @@ export async function gateBdOutreach(input: BdOutreachGateInput): Promise<BdOutr
         ? isLocalQuietHours(input.deal.city, clock.now())
         : false;
   const hygiene = evaluateContactHygiene({
-    isStopped,
-    isBanned,
-    isKnownMinor,
+    isStopped: safety.isStopped,
+    isBanned: safety.isBanned,
+    isKnownMinor: safety.isKnownMinor,
     lockdown: Boolean(input.lockdown),
     isCold: input.isCold ?? true,
     isQuietHours: quietHours,
@@ -934,7 +1117,7 @@ export async function gateBdOutreach(input: BdOutreachGateInput): Promise<BdOutr
   if (!hygiene.allowed) {
     return {
       allowed: false,
-      reason: bridgeReason ?? hygiene.reason,
+      reason: safety.bridgeReason ?? hygiene.reason,
       contactHash,
     };
   }
@@ -1052,6 +1235,8 @@ export interface PrepareBdKitShipmentInput {
   readonly deal: BdDeal;
   readonly store: MarketingStore;
   readonly engine?: BdPipelineEngine;
+  readonly bridge?: NetworkCoreBridge;
+  readonly env?: Record<string, string | undefined>;
   readonly clock?: Clock;
   readonly prefix?: "COAST" | "EVT" | "FLIER" | "SLEEVE";
   readonly sequenceNumber?: number;
@@ -1078,6 +1263,8 @@ export interface DispatchDueMysteryAuditInput {
   readonly store: MarketingStore;
   readonly paidAdapters: BdPaidAdapterLike;
   readonly engine?: BdPipelineEngine;
+  readonly bridge?: NetworkCoreBridge;
+  readonly env?: Record<string, string | undefined>;
   readonly clock?: Clock;
   readonly workerPayoutCents?: number;
   readonly dryRun?: boolean;
@@ -1187,6 +1374,13 @@ export async function dispatchDueMysteryAudit(
   if (!dueAtIso) {
     return { dispatched: false, reason: "no_audit_scheduled", auditDueAtIso: null };
   }
+  if (input.deal.stage === "closed_lost" || input.deal.stage === "audited") {
+    return {
+      dispatched: false,
+      reason: input.deal.stage === "closed_lost" ? "bd_deal_closed_lost" : "bd_deal_already_audited",
+      auditDueAtIso: dueAtIso,
+    };
+  }
   if (input.deal.notes && AUDIT_DISPATCHED_NOTE_RE.test(input.deal.notes)) {
     return { dispatched: false, reason: "audit_already_dispatched", auditDueAtIso: dueAtIso };
   }
@@ -1196,6 +1390,20 @@ export async function dispatchDueMysteryAudit(
   }
   if (!input.force && clock.now() < dueMs) {
     return { dispatched: false, reason: "audit_not_due_yet", auditDueAtIso: dueAtIso };
+  }
+  const safety = await evaluateBdContactSafety({
+    deal: input.deal,
+    store: input.store,
+    bridge: input.bridge,
+    engine,
+    env: input.env,
+  });
+  if (!safety.contactSafe) {
+    return {
+      dispatched: false,
+      reason: safety.reason ?? "bd_contact_unsafe",
+      auditDueAtIso: dueAtIso,
+    };
   }
   const batches = await input.store.listQrBatches({
     campaignId: input.deal.campaignId,
@@ -1239,6 +1447,8 @@ export async function dispatchDueMysteryAudit(
 export async function dispatchDueBdAudits(input: {
   readonly store: MarketingStore;
   readonly paidAdapters: BdPaidAdapterLike;
+  readonly bridge?: NetworkCoreBridge;
+  readonly env?: Record<string, string | undefined>;
   readonly clock?: Clock;
   readonly city?: string;
   readonly campaignId?: string;
@@ -1262,6 +1472,8 @@ export async function dispatchDueBdAudits(input: {
         deal,
         store: input.store,
         paidAdapters: input.paidAdapters,
+        bridge: input.bridge,
+        env: input.env,
         clock: input.clock,
         dryRun: input.dryRun,
       });
@@ -1333,8 +1545,36 @@ export function buildBringAFriendQrBatchPlan(
 export async function prepareBdKitShipment(
   input: PrepareBdKitShipmentInput,
 ): Promise<PrepareBdKitShipmentResult> {
+  if (input.deal.stage === "closed_lost") {
+    throw new PolicyViolationError(
+      "BD_DEAL_CLOSED_LOST",
+      "canShipBdKitOrGoLive",
+      "Cannot ship physical QR kit for a closed_lost BD deal.",
+    );
+  }
   const clock = input.clock ?? input.store.clock ?? new RealClock();
   const engine = input.engine ?? new BdPipelineEngine({ clock, store: input.store });
+  const safety = await evaluateBdContactSafety({
+    deal: input.deal,
+    store: input.store,
+    bridge: input.bridge,
+    engine,
+    env: input.env,
+  });
+  const kitSafetyPolicy = evaluateBdKitOrLivePolicy({
+    offeredCents: Math.max(0, Math.min(DEFAULT_MAX_VENUE_OFFER_CENTS, input.deal.offeredCents)),
+    maxVenueCents: DEFAULT_MAX_VENUE_OFFER_CENTS,
+    dtmfCallbackVerified: true,
+    contractSigned: true,
+    contactSafe: safety.contactSafe,
+  });
+  if (!kitSafetyPolicy.allowed) {
+    throw new PolicyViolationError(
+      "BD_CONTACT_UNSAFE",
+      "canShipBdKitOrGoLive",
+      `Cannot ship physical QR kit when venue contact is suppressed, stopped, banned, or minor (${safety.reason ?? kitSafetyPolicy.reason ?? "bd_contact_unsafe"}).`,
+    );
+  }
   const existingBatches = await input.store.listQrBatches({
     campaignId: input.deal.campaignId,
     city: input.deal.city,
@@ -1647,6 +1887,7 @@ export async function dispatchBdEmail(
       id: input.deal.id,
       campaignId: input.deal.campaignId,
       city: input.deal.city,
+      stage: input.deal.stage,
       contactEmail: email,
       businessPhone: input.deal.businessPhone,
     },
@@ -1659,7 +1900,7 @@ export async function dispatchBdEmail(
     env,
   });
   if (!gate.allowed) {
-    const blockedStatus = gate.reason?.includes("stop") ? "blocked_stop" : "blocked_policy";
+    const blockedStatus = isBdOptOutReason(gate.reason) ? "blocked_stop" : "blocked_policy";
     return {
       ok: false,
       deal: input.deal,
