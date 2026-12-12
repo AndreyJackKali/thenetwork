@@ -1,3 +1,5 @@
+// spec/marketingPolicy.md, "BD physical kit shipping and live venue activation require DTMF callback verification, signed contract, and contact safety"
+// spec/marketingPolicy.md, "Cross-surface contact safety and cooldowns block minors, opt-outs, bans, quiet hours, and spam streaks"
 import { describe, expect, test } from "vitest";
 import { SimClock } from "../../../packages/core/src/clock.ts";
 import { dropDb, migratedDb, pgAvailable } from "../../../packages/platform/test/pg.ts";
@@ -148,7 +150,7 @@ async function contractDealViaHttp(
   return { id: dealId };
 }
 
-describe.skipIf(!pgAvailable)("BD outreach lifecycle, kit shipment, and mystery-audit contact safety gates (HTTP + Postgres 16)", () => {
+describe.skipIf(!pgAvailable)('spec/marketingPolicy.md, "BD physical kit shipping and live venue activation require DTMF callback verification, signed contract, and contact safety" (HTTP + Postgres 16)', () => {
   test("blocks outreach emails and physical QR kit shipments for closed_lost BD deals", async ({
     onTestFinished,
   }) => {
