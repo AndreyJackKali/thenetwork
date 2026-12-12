@@ -1083,9 +1083,10 @@ export async function gateBdOutreach(input: BdOutreachGateInput): Promise<BdOutr
   const stats = statsList.reduce(
     (acc, cur) => ({
       daysSinceLastCold: Math.min(acc.daysSinceLastCold, cur.daysSinceLastCold),
-      coldTouches30d: Math.max(acc.coldTouches30d, cur.coldTouches30d),
+      // Each touchpoint row carries exactly one contact hash, so counts sum across hashes.
+      coldTouches30d: acc.coldTouches30d + cur.coldTouches30d,
       unansweredColdStreak: Math.max(acc.unansweredColdStreak, cur.unansweredColdStreak),
-      opTouchesToday: Math.max(acc.opTouchesToday, cur.opTouchesToday),
+      opTouchesToday: acc.opTouchesToday + cur.opTouchesToday,
     }),
     {
       daysSinceLastCold: Number.POSITIVE_INFINITY,
