@@ -3426,7 +3426,9 @@ export async function createMarketingServer(opts: MarketingServerOptions): Promi
                           ? dataObj.email.trim()
                           : typeof dataObj.from === "string" && dataObj.from.includes("@")
                             ? dataObj.from.trim()
-                            : null);
+                            : typeof dataObj.From === "string" && dataObj.From.includes("@")
+                              ? dataObj.From.trim()
+                              : null);
               const senderEmail =
                 typeof dataObj.from === "string" && dataObj.from.trim()
                   ? dataObj.from.trim()
