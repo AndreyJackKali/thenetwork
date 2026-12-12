@@ -30,14 +30,30 @@ test("the worker requested determines the category and count", () => {
   expect(isGigCommand("Do you need two waiters?")).toBe(false);
 });
 
-test("the poster confirms the requested number of waiters", async () => {
+test("a waiter audience never supplies the worker count", () => {
+  expect(parseGigPosting("need a tutor to help three waiters").slots).toBeUndefined();
+  expect(parseGigPosting("need a tutor to help three waiters and 2 bartenders").slots).toBeUndefined();
+  expect(parseGigPosting("need a tutor to help three waiters, two slots")).toMatchObject({ category: "tutoring", slots: 2 });
+  expect(parseGigPosting("need two photographers to take photos of 12 waiters").slots).toBe(2);
+  expect(parseGigPosting("need a waiter to serve 12 people").slots).toBeUndefined();
+  expect(isGigCommand("Need a waiter?")).toBe(false);
+  expect(isGigCommand("We don't need a waitress in Brooklyn, $50/hr")).toBe(false);
+});
+
+test.each([
+  ["need two waiters", "event_staff", 2],
+  ["need a waiter", "event_staff", 1],
+  ["need a waitress", "event_staff", 1],
+  ["post a gig: need a waiter, not 4 slots, 3 slots", "event_staff", 3],
+  ["need a photographer to take photos of 12 waiters", "photography", 1],
+] as const)("the poster confirms the requested worker count for %s", async (request, category, slots) => {
   const gigs: GigPosting[] = [];
   const w = new Mini([{ id: "mgr", name: "Morgan Lee", age: 30 }], {
     app: "peon", plans: false, hooks: { postings: true }, onGigPosting: gig => gigs.push(gig),
   });
   await w.onboard("mgr");
-  await w.say("mgr", "need two waiters in Brooklyn, $50/hr");
+  await w.say("mgr", request + " in Brooklyn, $50/hr");
   expect(gigs).toHaveLength(0);
   await w.say("mgr", "yes");
-  expect(gigs).toMatchObject([{ category: "event_staff", slots: 2 }]);
+  expect(gigs).toMatchObject([{ category, slots }]);
 });
