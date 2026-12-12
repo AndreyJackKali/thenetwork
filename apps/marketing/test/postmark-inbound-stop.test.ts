@@ -27,6 +27,26 @@ describe('spec/marketingPolicy.md, "Cross-surface contact safety ... opt-outs" v
     await server.stop();
   });
 
+  test("the same STOP payload with wrong Basic Auth credentials is rejected and suppresses nobody", async () => {
+    const raw = JSON.stringify({
+      From: "wrong.creds@example.com",
+      To: "outreach@marketing.example",
+      TextBody: "STOP",
+      MessageID: "pm_inbound_bad_auth",
+    });
+    const res = await fetch(`${server.url}/api/webhooks/email/postmark`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Basic ${Buffer.from("pmuser:not-the-pass").toString("base64")}`,
+      },
+      body: raw,
+    });
+    expect(res.status).toBe(401);
+    const hash = keyedContactHash("email", "wrong.creds@example.com", env);
+    expect(await store.isContactSuppressed(hash!)).toBeNull();
+  });
+
   test("a STOP reply delivered as a Postmark inbound payload suppresses the sender", async () => {
     // Postmark inbound webhook shape: capitalized From/To/TextBody, no RecordType.
     const raw = JSON.stringify({
